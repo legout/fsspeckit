@@ -10,19 +10,17 @@ This module contains functions for reading and writing Parquet files with suppor
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generator
-
-if TYPE_CHECKING:
-    import pyarrow as pa
+from collections.abc import Generator
+from typing import Any
 
 from fsspec import AbstractFileSystem
 
-from fsspeckit.common.partitions import path_to_glob
+from fsspeckit.common.logging import get_logger
 from fsspeckit.common.parallel import run_parallel
+from fsspeckit.common.partitions import path_to_glob
 from fsspeckit.datasets.schema import cast_schema
 from fsspeckit.datasets.schema import opt_dtype as opt_dtype_pa
 from fsspeckit.datasets.schema import unify_schemas as unify_schemas_pa
-from fsspeckit.common.logging import get_logger
 
 # Get module logger
 logger = get_logger(__name__)
@@ -81,7 +79,7 @@ def _read_parquet_file(
         if not path.endswith(".parquet"):
             logger.error(
                 "Invalid file extension in {path}: must end with .parquet",
-                extra=context,
+                **context,
             )
             raise ValueError(
                 f"Path '{path}' does not point to a Parquet file. "
@@ -89,7 +87,7 @@ def _read_parquet_file(
             )
 
         table = pq.read_table(path, filesystem=self, **kwargs)
-        logger.debug("Successfully read Parquet: {path}", extra=context)
+        logger.debug("Successfully read Parquet: {path}", **context)
 
         if include_file_path:
             table = table.add_column(
@@ -102,28 +100,27 @@ def _read_parquet_file(
         return table
 
     except FileNotFoundError as e:
-        logger.error("File not found during {operation}: {path}", extra=context)
+        logger.error("File not found during {operation}: {path}", **context)
         raise FileNotFoundError(f"File not found during {operation}: {path}") from e
     except PermissionError as e:
-        logger.error("Permission denied during {operation}: {path}", extra=context)
+        logger.error("Permission denied during {operation}: {path}", **context)
         raise PermissionError(f"Permission denied during {operation}: {path}") from e
     except OSError as e:
         logger.error(
             "System error during {operation}: {path} - {error}",
-            extra={**context, "error": str(e)},
+            **{**context, "error": str(e)},
         )
         raise OSError(f"System error during {operation}: {path} - {e}") from e
     except ValueError as e:
         logger.error(
             "Invalid Parquet file in {path}: {error}",
-            extra={**context, "error": str(e)},
+            **{**context, "error": str(e)},
         )
         raise ValueError(f"Invalid Parquet file in {path}: {e}") from e
     except Exception as e:
-        logger.error(
+        logger.exception(
             "Unexpected error during {operation}: {path} - {error}",
-            extra={**context, "error": str(e)},
-            exc_info=True,
+            **{**context, "error": str(e)},
         )
         raise
 
@@ -255,7 +252,7 @@ def _read_parquet(
             # if opt_dtypes:
             #    result = opt_dtype_pa(result, strict=False)
             return result
-        elif isinstance(tables, pa.Table):
+        elif isinstance(tables, pa_mod.Table):
             # if opt_dtypes:
             #    tables = opt_dtype_pa(tables, strict=False)
             return tables
@@ -568,6 +565,8 @@ def write_parquet(
 
     # Convert data to pyarrow table
     data = to_pyarrow_table(data, concat=True, unique=False)
+    if data.num_rows == 0:
+        raise ValueError("Cannot write an empty Parquet table")
 
     # Apply schema if provided
     if schema is not None:

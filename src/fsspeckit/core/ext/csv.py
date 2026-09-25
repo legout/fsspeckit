@@ -9,21 +9,22 @@ This module contains functions for reading and writing CSV files with support fo
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generator
+from collections.abc import Generator
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    import polars as pl
     import pandas as pd
+    import polars as pl
     import pyarrow as pa
 
 from fsspec import AbstractFileSystem
 
-# Import lazy helpers for optional dependencies
-from fsspeckit.common.optional import _import_polars, _import_pandas, _import_pyarrow
-
-from fsspeckit.common.partitions import path_to_glob
-from fsspeckit.common.parallel import run_parallel
 from fsspeckit.common.logging import get_logger
+
+# Import lazy helpers for optional dependencies
+from fsspeckit.common.optional import _import_pandas, _import_polars, _import_pyarrow
+from fsspeckit.common.parallel import run_parallel
+from fsspeckit.common.partitions import resolve_file_paths
 
 # Get module logger
 logger = get_logger(__name__)
@@ -108,10 +109,9 @@ def _read_csv_file(
         )
         raise ValueError(f"Invalid CSV format in {path}: {e}") from e
     except Exception as e:
-        logger.error(
+        logger.exception(
             "Unexpected error during {operation}: {path} - {error}",
             **{**context, "error": str(e)},
-            exc_info=True,
         )
         raise
 
@@ -161,12 +161,10 @@ def _read_csv(
     pl = _import_polars()
 
     # Handle path resolution and determine if we have multiple files
-    if isinstance(path, str):
-        path = path_to_glob(path, format="csv")
-        path = self.glob(path)
+    path = resolve_file_paths(self, path, format="csv")
 
     # Determine if we have multiple files and process accordingly
-    if isinstance(path, list) and len(path) > 1:
+    if len(path) > 1:
         # Multiple files case
         if use_threads:
             dfs = run_parallel(
@@ -191,9 +189,9 @@ def _read_csv(
                 )
                 for p in path
             ]
-    else:
+    elif path:
         # Single file case
-        single_path = path[0] if isinstance(path, list) else path
+        single_path = path[0]
         dfs = _read_csv_file(
             single_path,
             self=self,
@@ -203,6 +201,9 @@ def _read_csv(
         )
 
     # Handle concatenation - ensure consistent structure
+    if not path:
+        return pl.DataFrame() if concat else []
+
     if not isinstance(dfs, list):
         dfs = [dfs]  # Convert single DataFrame to list for consistent handling
 
@@ -271,13 +272,7 @@ def _read_csv_batches(
     pl = _import_polars()
 
     # Handle path resolution
-    if isinstance(path, str):
-        path = path_to_glob(path, format="csv")
-        path = self.glob(path)
-
-    # Ensure path is a list
-    if isinstance(path, str):
-        path = [path]
+    path = resolve_file_paths(self, path, format="csv")
 
     # Process files in batches
     for i in range(0, len(path), batch_size):
@@ -311,7 +306,7 @@ def _read_csv_batches(
         # if opt_dtypes:
         #    batch_dfs = [opt_dtype_pl(df, strict=False) for df in batch_dfs]
 
-        if concat and len(batch_dfs) > 1:
+        if concat:
             result = pl.concat(batch_dfs, how="diagonal_relaxed")
             # if opt_dtypes:
             #    result = opt_dtype_pl(result, strict=False)
@@ -490,34 +485,55 @@ def write_csv(
     try:
         if isinstance(data, pl.LazyFrame):
             data = data.collect()
-        if isinstance(data, pl.DataFrame):
-            if append:
-                with self.open(path, "ab") as f:
-                    data.write_csv(f, has_header=not append, **kwargs)
-            else:
-                with self.open(path, "wb") as f:
-                    data.write_csv(f, **kwargs)
-        else:
-            # Handle other data types (pa.Table, pd.DataFrame, etc.)
+        if not isinstance(data, pl.DataFrame):
             from fsspeckit.common.optional import (
                 _PANDAS_AVAILABLE,
                 _PYARROW_AVAILABLE,
             )
 
-            if _PYARROW_AVAILABLE:
-                pa = _import_pyarrow()
-                if isinstance(data, pa.Table):
-                    pl.from_arrow(data).write_csv(path, **kwargs)
-                    return
+            if _PYARROW_AVAILABLE and isinstance(data, _import_pyarrow().Table):
+                data = pl.from_arrow(data)
+            elif _PANDAS_AVAILABLE and isinstance(data, _import_pandas().DataFrame):
+                data = pl.from_pandas(data)
+            elif isinstance(data, (dict, list)):
+                data = pl.DataFrame(data)
+            else:
+                raise ValueError(f"Unsupported CSV input type: {type(data).__name__}")
 
-            if _PANDAS_AVAILABLE:
-                pd = _import_pandas()
-                if isinstance(data, pd.DataFrame):
-                    pl.from_pandas(data).write_csv(path, **kwargs)
-                    return
+        header_options = [
+            key for key in ("include_header", "header", "has_header") if key in kwargs
+        ]
+        if len(header_options) > 1:
+            raise ValueError("Specify only one CSV header option")
+        if header_options and header_options[0] != "include_header":
+            kwargs["include_header"] = kwargs.pop(header_options[0])
 
-            # Fallback: try to convert to DataFrame
-            pl.DataFrame(data).write_csv(path, **kwargs)
+        if append:
+            explicit_header = "include_header" in kwargs
+            include_header = kwargs.pop("include_header", None)
+            needs_separator = False
+            if self.exists(path):
+                with self.open(path, "rb") as existing:
+                    existing.seek(0, 2)
+                    size = existing.tell()
+                    if size:
+                        if explicit_header and include_header:
+                            raise ValueError(
+                                "Appending to a nonempty CSV requires "
+                                "include_header=False"
+                            )
+                        include_header = False
+                        existing.seek(-1, 2)
+                        needs_separator = existing.read(1) not in (b"\n", b"\r")
+            if include_header is None:
+                include_header = True
+            with self.open(path, "ab") as f:
+                if needs_separator:
+                    f.write(b"\n")
+                data.write_csv(f, include_header=include_header, **kwargs)
+        else:
+            with self.open(path, "wb") as f:
+                data.write_csv(f, **kwargs)
 
         logger.debug("Successfully wrote CSV: {path}", **context)
 
@@ -542,9 +558,8 @@ def write_csv(
         )
         raise ValueError(f"Invalid data format for CSV write in {path}: {e}") from e
     except Exception as e:
-        logger.error(
+        logger.exception(
             "Unexpected error during {operation}: {path} - {error}",
             **{**context, "error": str(e)},
-            exc_info=True,
         )
         raise

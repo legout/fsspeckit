@@ -1,6 +1,7 @@
 """Type conversion and data transformation utilities."""
 
-from typing import Any, Generator
+from collections.abc import Generator as GeneratorABC
+from typing import Any
 
 
 def dict_to_dataframe(data: Any, unique: bool | list[str] | str = False) -> Any:
@@ -153,65 +154,83 @@ def to_pyarrow_table(
     pd = _import_pandas()
     pa = _import_pyarrow()
 
-    # Convert dict to DataFrame first
+    def _cast(table: Any) -> Any:
+        return table.cast(convert_large_types_to_normal(table.schema))
+
+    def _unique(table: Any) -> Any:
+        if not unique:
+            return table
+        return (
+            pl.from_arrow(table)
+            .unique(
+                subset=None if not isinstance(unique, (str, list)) else unique,
+                maintain_order=True,
+            )
+            .to_arrow()
+        )
+
+    if isinstance(data, pa.RecordBatchReader):
+        data = data.read_all()
+    elif isinstance(data, GeneratorABC):
+        data = list(data)
+
     if isinstance(data, dict):
-        data = dict_to_dataframe(data)
-    if isinstance(data, list):
-        if isinstance(data[0], dict):
+        data = dict_to_dataframe(data, unique=unique)
+    elif isinstance(data, list):
+        if not data:
+            raise ValueError("Input data cannot be empty")
+        if all(isinstance(item, dict) for item in data):
             data = dict_to_dataframe(data, unique=unique)
 
-    # Ensure data is a list for uniform processing
     if not isinstance(data, list):
         data = [data]
+    if not data:
+        raise ValueError("Input data cannot be empty")
 
-    # Collect lazy frames
-    if isinstance(data[0], pl.LazyFrame):
-        data = [dd.collect() for dd in data]
+    if all(isinstance(item, pl.LazyFrame) for item in data):
+        data = [item.collect() for item in data]
 
-    # Convert based on the first item's type
-    if isinstance(data[0], pl.DataFrame):
+    first = data[0]
+    if isinstance(first, pa.Table):
+        if not all(isinstance(item, pa.Table) for item in data):
+            raise ValueError("Input data must contain only PyArrow tables")
+        tables = [_cast(item) for item in data]
+        if not concat:
+            return tables
+        table = (
+            pa.concat_tables(tables, promote_options="permissive")
+            if len(tables) > 1
+            else tables[0]
+        )
+        return _unique(table)
+
+    if isinstance(first, pl.DataFrame):
+        if not all(isinstance(item, pl.DataFrame) for item in data):
+            raise ValueError("Input data must contain only Polars dataframes")
+        frames = data
         if concat:
-            data = pl.concat(data, how="diagonal_relaxed")
+            frame = pl.concat(frames, how="diagonal_relaxed")
             if unique:
-                data = data.unique(
+                frame = frame.unique(
                     subset=None if not isinstance(unique, (str, list)) else unique,
                     maintain_order=True,
                 )
-            data = data.to_arrow()
-            data = data.cast(convert_large_types_to_normal(data.schema))
-        else:
-            data = [dd.to_arrow() for dd in data]
-            data = [dd.cast(convert_large_types_to_normal(dd.schema)) for dd in data]
+            return _cast(frame.to_arrow())
+        return [_cast(item.to_arrow()) for item in frames]
 
-    elif isinstance(data[0], pd.DataFrame):
-        data = [pa.Table.from_pandas(dd, preserve_index=False) for dd in data]
+    if isinstance(first, pd.DataFrame):
+        if not all(isinstance(item, pd.DataFrame) for item in data):
+            raise ValueError("Input data must contain only Pandas dataframes")
+        tables = [pa.Table.from_pandas(item, preserve_index=False) for item in data]
         if concat:
-            data = pa.concat_tables(data, promote_options="permissive")
-            if unique:
-                data = (
-                    pl.from_arrow(data)
-                    .unique(
-                        subset=None if not isinstance(unique, (str, list)) else unique,
-                        maintain_order=True,
-                    )
-                    .to_arrow()
-                )
-                data = data.cast(convert_large_types_to_normal(data.schema))
+            return _cast(_unique(pa.concat_tables(tables, promote_options="permissive")))
+        return [_cast(item) for item in tables]
 
-    elif isinstance(data[0], (pa.RecordBatch, Generator)):
+    if isinstance(first, pa.RecordBatch):
+        if not all(isinstance(item, pa.RecordBatch) for item in data):
+            raise ValueError("Input data must contain only PyArrow record batches")
         if concat:
-            data = pa.Table.from_batches(data)
-            if unique:
-                data = (
-                    pl.from_arrow(data)
-                    .unique(
-                        subset=None if not isinstance(unique, (str, list)) else unique,
-                        maintain_order=True,
-                    )
-                    .to_arrow()
-                )
-                data = data.cast(convert_large_types_to_normal(data.schema))
-        else:
-            data = [pa.Table.from_batches([dd]) for dd in data]
+            return _cast(_unique(pa.Table.from_batches(data)))
+        return [_cast(pa.Table.from_batches([item])) for item in data]
 
-    return data
+    raise ValueError(f"Unsupported input type: {type(first).__name__}")

@@ -335,7 +335,7 @@ def get_partition_columns_from_paths(
         for col, _ in partitions:
             columns.add(col)
 
-    return sorted(list(columns))
+    return sorted(columns)
 
 
 def create_partition_expression(
@@ -409,53 +409,53 @@ def apply_partition_pruning(
 
 
 def path_to_glob(path: str, format: str | None = None) -> str:
-    """Convert a path to a glob pattern for file matching.
-
-    Intelligently converts paths to glob patterns that match files of the specified
-    format, handling various directory and wildcard patterns.
-
-    Args:
-        path: Base path to convert. Can include wildcards (* or **).
-            Examples: "data/", "data/*.json", "data/**"
-        format: File format to match (without dot). If None, inferred from path.
-            Examples: "json", "csv", "parquet"
-
-    Returns:
-        str: Glob pattern that matches files of specified format.
-            Examples: "data/**/*.json", "data/*.csv"
-
-    Example:
-        ```python
-        # Basic directory
-        print(path_to_glob("data", "json"))
-        # 'data/**/*.json'
-
-        # With wildcards
-        print(path_to_glob("data/**", "csv"))
-        # 'data/**/*.csv'
-
-        # Format inference
-        print(path_to_glob("data/file.parquet"))
-        # 'data/file.parquet'
-        ```
-    """
+    """Convert a path to a glob pattern for matching files of ``format``."""
     path = path.rstrip("/")
     if format is None:
-        if ".json" in path:
-            format = "json"
-        elif ".csv" in path:
-            format = "csv"
-        elif ".parquet" in path:
-            format = "parquet"
+        for candidate in ("jsonl", "json", "csv", "parquet"):
+            if path.endswith(f".{candidate}"):
+                format = candidate
+                break
 
-    if format is not None and format in path:
+    if format is not None and path.endswith(f".{format}"):
         return path
-    else:
-        if path.endswith("**"):
-            return posixpath.join(path, f"*.{format}")
-        elif path.endswith("*"):
-            if path.endswith("*/*"):
-                return path + f".{format}"
-            return posixpath.join(path.rstrip("/*"), f"*.{format}")
-        return posixpath.join(path, f"**/*.{format}")
+    if path.endswith("**"):
+        return posixpath.join(path, f"*.{format}")
+    head, separator, last = path.rpartition("/")
+    if any(char in last for char in "*?["):
+        # Explicit file glob: keep the caller's filename constraint, add the suffix.
+        return f"{head}{separator}{last}.{format}"
+    return posixpath.join(path, f"**/*.{format}")
 
+
+def resolve_file_paths(self: Any, path: str | list[str], format: str) -> list[str]:
+    """Resolve files, directories, and globs through a supplied filesystem."""
+    paths = [path] if isinstance(path, str) else path
+    resolved: list[str] = []
+
+    def has_glob(value: str) -> bool:
+        return any(char in value for char in "*?[")
+
+    for value in paths:
+        if has_glob(value):
+            resolved.extend(self.glob(path_to_glob(value, format=format)))
+            continue
+
+        isdir = getattr(self, "isdir", None)
+        isfile = getattr(self, "isfile", None)
+        exists = getattr(self, "exists", None)
+        if callable(isfile) and isfile(value):
+            resolved.append(value)
+        elif callable(isdir) and isdir(value):
+            resolved.extend(
+                self.glob(posixpath.join(value.rstrip("/"), f"**/*.{format}"))
+            )
+        elif callable(exists) and exists(value):
+            resolved.append(value)
+        elif callable(exists):
+            raise FileNotFoundError(f"Path does not exist: {value}")
+        else:
+            # Small test doubles may only implement open/glob.
+            resolved.append(value)
+
+    return resolved

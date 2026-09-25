@@ -9,24 +9,23 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    pass  # Type checking imports moved to individual functions as needed
+from typing import Any
 
 from fsspec import AbstractFileSystem
 
+from fsspeckit.common.logging import get_logger
+
 # Import lazy helpers for optional dependencies
 from fsspeckit.common.optional import _import_polars
+from fsspeckit.core.ext.csv import read_csv as _read_json_csv
+from fsspeckit.core.ext.csv import write_csv as _write_csv_format
 
 # Import format-specific readers and writers
 from fsspeckit.core.ext.json import read_json as _read_json_json
-from fsspeckit.core.ext.csv import read_csv as _read_json_csv
-from fsspeckit.core.ext.parquet import read_parquet as _read_json_parquet
 from fsspeckit.core.ext.json import write_json as _write_json_format
-from fsspeckit.core.ext.csv import write_csv as _write_csv_format
+from fsspeckit.core.ext.json import write_jsonl as _write_jsonl_format
+from fsspeckit.core.ext.parquet import read_parquet as _read_json_parquet
 from fsspeckit.core.ext.parquet import write_parquet as _write_parquet_format
-from fsspeckit.common.logging import get_logger
 
 # Get module logger
 logger = get_logger(__name__)
@@ -34,12 +33,14 @@ logger = get_logger(__name__)
 # Format dispatch mappings
 READ_HANDLERS = {
     "json": _read_json_json,
+    "jsonl": _read_json_json,
     "csv": _read_json_csv,
     "parquet": _read_json_parquet,
 }
 
 WRITE_HANDLERS = {
     "json": _write_json_format,
+    "jsonl": _write_jsonl_format,
     "csv": _write_csv_format,
     "parquet": _write_parquet_format,
 }
@@ -144,8 +145,10 @@ def read_files(
     }
 
     # Add format-specific arguments
-    if format == "json":
+    if format in ("json", "jsonl"):
         common_args["jsonlines"] = jsonlines
+        if format == "jsonl":
+            common_args["jsonlines"] = True
 
     if batch_size is not None:
         common_args["batch_size"] = batch_size
@@ -187,8 +190,8 @@ def write_files(
     self,
     data: Any,
     path: str | list[str],
-    basename: str = None,
-    format: str = None,
+    basename: str | None = None,
+    format: str | None = None,
     concat: bool = True,
     unique: bool | list[str] | str = False,
     mode: str = "append",  # append, overwrite, delete_matching, error_if_exists
@@ -229,6 +232,8 @@ def write_files(
     # Normalize data to a list
     if not isinstance(data, list):
         data = [data]
+    if not data:
+        raise ValueError("Input data cannot be empty")
 
     from fsspeckit.common.optional import (
         _PANDAS_AVAILABLE,
@@ -240,7 +245,7 @@ def write_files(
     # Handle concatenation
     if concat:
         if isinstance(data[0], dict):
-            data = dict_to_dataframe(data)
+            data = [dict_to_dataframe(data)]
         # Concatenate polars LazyFrame/DataFrame inputs into one frame.
         pl = _import_polars()
         if isinstance(data[0], pl.LazyFrame):
@@ -275,9 +280,9 @@ def write_files(
     # Determine format if not specified
     if format is None:
         format = (
-            path[0].split(".")[-1]
+            path[0].rsplit(".", 1)[-1]
             if isinstance(path, list) and "." in path[0]
-            else path.split(".")[-1]
+            else path.rsplit(".", 1)[-1]
             if isinstance(path, str) and "." in path
             else "parquet"
         )
@@ -285,6 +290,9 @@ def write_files(
     # Normalize path to a list
     if isinstance(path, str):
         path = [path]
+
+    if format == "jsonl" and mode != "append":
+        raise ValueError("JSONL folder writes only support mode='append'")
 
     # Ensure data and path lists have compatible lengths
     if len(data) != len(path):
@@ -305,27 +313,40 @@ def write_files(
     ) -> None:
         """Write a single data item to a single path."""
         # Add format extension if missing
-        if f".{format}" not in path_item:
+        explicit_basename = basename is not None
+        generated_target = not path_item.endswith(f".{format}")
+        if generated_target:
             if not basename:
                 basename = (
-                    f"data-{dt.datetime.now().strftime('%Y%m%d_%H%M%S%f')[:-3]}-"
+                    f"data-{dt.datetime.now(dt.UTC).strftime('%Y%m%d_%H%M%S%f')[:-3]}-"
                     f"{uuid.uuid4().hex[:16]}"
                 )
             path_item = f"{path_item}/{basename}-{index}.{format}"
+
+        def append_path() -> str:
+            if not self.exists(path_item):
+                return path_item
+            caller_named = explicit_basename or not generated_target
+            if caller_named:
+                # A caller-supplied colliding part name must fail before overwriting.
+                raise FileExistsError(f"File already exists: {path_item}")
+            stem, extension = path_item.rsplit(".", 1)
+            candidate = f"{stem}-{index}.{extension}"
+            suffix = 1
+            while self.exists(candidate):
+                candidate = f"{stem}-{index}-{suffix}.{extension}"
+                suffix += 1
+            return candidate
 
         # Handle different write modes
         if mode == "delete_matching":
             write_file(self, data_item, path_item, format, **kwargs)
         elif mode == "overwrite":
             if self.exists(path_item):
-                self.fs.rm(path_item, recursive=True)
+                self.rm(path_item, recursive=True)
             write_file(self, data_item, path_item, format, **kwargs)
         elif mode == "append":
-            if not self.exists(path_item):
-                write_file(self, data_item, path_item, format, **kwargs)
-            else:
-                path_item = path_item.replace(f".{format}", f"-{index}.{format}")
-                write_file(self, data_item, path_item, format, **kwargs)
+            write_file(self, data_item, append_path(), format, **kwargs)
         elif mode == "error_if_exists":
             if self.exists(path_item):
                 raise FileExistsError(f"File already exists: {path_item}")
