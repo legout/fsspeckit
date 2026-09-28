@@ -614,6 +614,9 @@ class PyarrowDatasetIO(BaseDatasetHandler):
         Returns:
             MergeResult with detailed statistics
         """
+        if strategy not in ("insert", "update", "upsert"):
+            raise ValueError("strategy must be one of: insert, update, upsert")
+
         import pyarrow.parquet as pq
         import pyarrow.dataset as ds
 
@@ -1143,6 +1146,17 @@ class PyarrowDatasetIO(BaseDatasetHandler):
         ):
             insert_table = _select_rows_by_keys(source_table, inserted_key_tracker)
             inserted_rows = insert_table.num_rows
+            if target_files:
+                from fsspeckit.datasets.schema import cast_schema
+
+                target_schema = pa_mod.unify_schemas(
+                    [
+                        pq.read_schema(file, filesystem=self._filesystem)
+                        for file in target_files
+                    ],
+                    promote_options="permissive",
+                )
+                insert_table = cast_schema(insert_table, target_schema)
             write_res = self.write_dataset(
                 insert_table,
                 path,

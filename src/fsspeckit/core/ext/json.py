@@ -10,7 +10,8 @@ files with support for:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generator
+from collections.abc import Generator
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # Type checking imports for optional dependencies
@@ -18,13 +19,12 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 # Import lazy helpers for optional dependencies
-from fsspeckit.common.optional import _import_orjson
-
 from fsspec import AbstractFileSystem
 
-from fsspeckit.common.parallel import run_parallel
-from fsspeckit.common.partitions import path_to_glob
 from fsspeckit.common.logging import get_logger
+from fsspeckit.common.optional import _import_orjson
+from fsspeckit.common.parallel import run_parallel
+from fsspeckit.common.partitions import resolve_file_paths
 
 # Conditionally import polars utilities
 try:
@@ -121,10 +121,9 @@ def _read_json_file(
         )
         raise ValueError(f"Invalid JSON in {path}: {e}") from e
     except Exception as e:
-        logger.error(
+        logger.exception(
             "Unexpected error during {operation}: {path} - {error}",
             **{**context, "error": str(e)},
-            exc_info=True
         )
         raise
 
@@ -208,73 +207,53 @@ def _read_json(
         (dict | list[dict] | pl.DataFrame | list[pl.DataFrame]):
             Dictionary, list of dictionaries, DataFrame or list of DataFrames.
     """
-    if isinstance(path, str):
-        path = path_to_glob(path, format="json")
-        path = self.glob(path)
+    paths = resolve_file_paths(
+        self, path, format="jsonl" if jsonlines else "json"
+    )
 
-    if isinstance(path, list):
-        if use_threads:
-            data = run_parallel(
-                _read_json_file,
-                path,
-                self=self,
-                include_file_path=include_file_path,
-                jsonlines=jsonlines,
-                n_jobs=-1,
-                backend="threading",
-                verbose=verbose,
-                **kwargs,
-            )
-        else:
-            data = [
-                _read_json_file(
-                    path=p,
-                    self=self,
-                    include_file_path=include_file_path,
-                    jsonlines=jsonlines,
-                )
-                for p in path
-            ]
-    else:
-        data = _read_json_file(
-            path=path,
+    if not paths:
+        if as_dataframe:
+            return pl.DataFrame() if concat else []
+        return []
+
+    if use_threads:
+        data = run_parallel(
+            _read_json_file,
+            paths,
             self=self,
             include_file_path=include_file_path,
             jsonlines=jsonlines,
+            n_jobs=-1,
+            backend="threading",
+            verbose=verbose,
+            **kwargs,
         )
+    else:
+        data = [
+            _read_json_file(
+                path=p,
+                self=self,
+                include_file_path=include_file_path,
+                jsonlines=jsonlines,
+            )
+            for p in paths
+        ]
     if as_dataframe:
-        if not include_file_path:
-            # Handle both single file (dict) and multiple files (list) cases
-            if isinstance(data, list):
-                data = [pl.DataFrame(d) for d in data]
-            else:
-                data = [pl.DataFrame(data)]
-        else:
-            # Handle both single file (dict) and multiple files (list) cases
-            if isinstance(data, list):
-                data = [
-                    [
-                        pl.DataFrame(_data[k]).with_columns(
-                            pl.lit(k).alias("file_path")
-                        )
-                        for k in _data
-                    ][0]
-                    for _data in data
-                ]
-            else:
-                data = [
-                    [
-                        pl.DataFrame(data[k]).with_columns(pl.lit(k).alias("file_path"))
-                        for k in data
-                    ][0]
-                ]
-        if opt_dtypes:
-            data = [opt_dtype_pl(df, strict=False) for df in data]
+        frames = []
+        for file_path, file_data in zip(paths, data):
+            if include_file_path:
+                file_data = file_data[file_path]
+            frame = pl.DataFrame(file_data)
+            if include_file_path:
+                frame = frame.with_columns(pl.lit(file_path).alias("file_path"))
+            frames.append(frame)
+        if opt_dtypes and opt_dtype_pl is not None:
+            frames = [opt_dtype_pl(df, strict=False) for df in frames]
         if concat:
-            result = pl.concat(data, how="diagonal_relaxed")
+            return pl.concat(frames, how="diagonal_relaxed")
             # if opt_dtypes:
             #   result = opt_dtype_pl(result, strict=False)
-            return result
+        return frames
     return data
 
 
@@ -335,9 +314,9 @@ def _read_json_batches(
         ...     print(f"Processing {batch['file_path'][0]}")
     """
     # Handle path resolution
-    if isinstance(path, str):
-        path = path_to_glob(path, format="json")
-        path = self.glob(path)
+    path = resolve_file_paths(
+        self, path, format="jsonl" if jsonlines else "json"
+    )
 
     # Process files in batches
     for i in range(0, len(path), batch_size):
@@ -368,21 +347,17 @@ def _read_json_batches(
             ]
 
         if as_dataframe:
-            if not include_file_path:
-                batch_dfs = [pl.DataFrame(d) for d in batch_data]
-            else:
-                batch_dfs = [
-                    [
-                        pl.DataFrame(_data[k]).with_columns(
-                            pl.lit(k).alias("file_path")
-                        )
-                        for k in _data
-                    ][0]
-                    for _data in batch_data
-                ]
-            if opt_dtypes:
+            batch_dfs = []
+            for file_path, file_data in zip(batch_paths, batch_data):
+                if include_file_path:
+                    file_data = file_data[file_path]
+                frame = pl.DataFrame(file_data)
+                if include_file_path:
+                    frame = frame.with_columns(pl.lit(file_path).alias("file_path"))
+                batch_dfs.append(frame)
+            if opt_dtypes and opt_dtype_pl is not None:
                 batch_dfs = [opt_dtype_pl(df, strict=False) for df in batch_dfs]
-            if concat and len(batch_dfs) > 1:
+            if concat:
                 batch_df = pl.concat(batch_dfs, how="diagonal_relaxed")
                 # if opt_dtypes:
                 #    batch_df = opt_dtype_pl(batch_df, strict=False)
@@ -505,13 +480,7 @@ def read_json(
 
 def write_json(
     self: AbstractFileSystem,
-    data: dict
-    | pl.DataFrame
-    | pl.LazyFrame
-    | pa.Table
-    | pd.DataFrame
-    | dict
-    | list[dict],
+    data: dict | pl.DataFrame | pl.LazyFrame | pa.Table | pd.DataFrame | list[dict],
     path: str,
     append: bool = False,
 ) -> None:
@@ -572,12 +541,61 @@ def write_json(
     elif isinstance(data, pa_mod.Table):
         data = data.to_pydict()
     if append:
+        records = [data] if isinstance(data, dict) else data
+        if not isinstance(records, list):
+            raise ValueError("JSON append data must be a dictionary or list")
+
+        needs_separator = False
+        if self.exists(path):
+            with self.open(path, "rb") as existing:
+                existing.seek(0, 2)
+                size = existing.tell()
+                if size:
+                    existing.seek(-1, 2)
+                    needs_separator = existing.read(1) != b"\n"
         with self.open(path, "ab") as f:
-            if isinstance(data, dict):
-                f.write(orjson.dumps(data) + b"\n")
-            else:
-                for record in data:
-                    f.write(orjson.dumps(record) + b"\n")
+            if needs_separator:
+                f.write(b"\n")
+            for record in records:
+                f.write(orjson.dumps(record) + b"\n")
     else:
         with self.open(path, "wb") as f:
             f.write(orjson.dumps(data))
+
+
+def write_jsonl(
+    self: AbstractFileSystem,
+    data: Any,
+    path: str,
+) -> None:
+    """Write one compact JSON record per line through the supplied filesystem."""
+    from fsspeckit.common.optional import (
+        _PANDAS_AVAILABLE,
+        _import_pandas,
+        _import_pyarrow,
+    )
+
+    orjson = _import_orjson()
+    pa_mod = _import_pyarrow()
+    if pl is not None and isinstance(data, pl.LazyFrame):
+        data = data.collect()
+    if pl is not None and isinstance(data, pl.DataFrame):
+        records = data.to_dicts()
+    else:
+        if _PANDAS_AVAILABLE and isinstance(data, _import_pandas().DataFrame):
+            records = pa_mod.Table.from_pandas(data, preserve_index=False).to_pylist()
+        elif isinstance(data, pa_mod.Table):
+            records = data.to_pylist()
+        elif isinstance(data, dict):
+            records = [data]
+        elif isinstance(data, list) and all(isinstance(item, dict) for item in data):
+            records = data
+        else:
+            raise ValueError(
+                "JSONL input must be a dictionary, list of dictionaries, "
+                "or dataframe"
+            )
+
+    with self.open(path, "wb") as f:
+        for record in records:
+            f.write(orjson.dumps(record) + b"\n")

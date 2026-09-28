@@ -28,7 +28,7 @@ class TestUtilsBackwardsCompatibility:
         # Test common utilities
         from fsspeckit.utils import setup_logging, run_parallel
         from fsspeckit.common.logging import setup_logging as CanonicalSetupLogging
-        from fsspeckit.common.misc import run_parallel as CanonicalRunParallel
+        from fsspeckit.common.parallel import run_parallel as CanonicalRunParallel
 
         assert setup_logging is CanonicalSetupLogging
         assert run_parallel is CanonicalRunParallel

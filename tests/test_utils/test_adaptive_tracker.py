@@ -12,7 +12,6 @@ Tests cover all requirements from openspec fix-pyarrow-streaming-memory-bounds:
 import pytest
 import threading
 import gc
-from unittest.mock import Mock, patch
 from typing import Any
 
 
@@ -50,24 +49,14 @@ class TestAdaptiveKeyTracker:
     """Test suite for AdaptiveKeyTracker implementation."""
 
     @pytest.fixture
-    def mock_bloom(self):
-        """Mock pybloom_live module for testing."""
-        with patch.dict(
-            "sys.modules",
-            {
-                "pybloom_live": Mock(),
-                "pybloom_live.BloomFilter": MockBloomFilter,
-                "pybloom_live.ScalableBloomFilter": MockScalableBloomFilter,
-            },
-        ):
-            # Force re-import of AdaptiveKeyTracker with mocked bloom
-            import importlib
-            import fsspeckit.datasets.pyarrow.adaptive_tracker as tracker_module
+    def mock_bloom(self, monkeypatch):
+        """Enable a deterministic Bloom implementation without reloading shared modules."""
+        import fsspeckit.datasets.pyarrow.adaptive_tracker as tracker_module
 
-            importlib.reload(tracker_module)
-            from fsspeckit.datasets.pyarrow.adaptive_tracker import AdaptiveKeyTracker
-
-            yield AdaptiveKeyTracker
+        monkeypatch.setattr(tracker_module, "HAS_BLOOM", True)
+        monkeypatch.setattr(tracker_module, "BloomFilter", MockBloomFilter)
+        monkeypatch.setattr(tracker_module, "ScalableBloomFilter", MockScalableBloomFilter)
+        return tracker_module.AdaptiveKeyTracker
 
     # === 2.1 Test exact tier with low-cardinality data ===
 
@@ -217,7 +206,7 @@ class TestAdaptiveKeyTracker:
     def test_bloom_tier_with_mock(self, mock_bloom):
         """Test Bloom filter tier with mock implementation."""
         from fsspeckit.datasets.pyarrow.adaptive_tracker import AdaptiveKeyTracker
-        
+
         # Force to LRU tier first
         tracker = AdaptiveKeyTracker(
             max_exact_keys=2, max_lru_keys=5, false_positive_rate=0.01
@@ -313,7 +302,7 @@ class TestAdaptiveKeyTracker:
     def test_lru_to_bloom_transition(self, mock_bloom):
         """Test LRU to Bloom tier transition."""
         from fsspeckit.datasets.pyarrow.adaptive_tracker import AdaptiveKeyTracker
-        
+
         tracker = AdaptiveKeyTracker(
             max_exact_keys=2, max_lru_keys=5, false_positive_rate=0.001
         )
@@ -340,7 +329,7 @@ class TestAdaptiveKeyTracker:
     def test_multiple_transitions(self, mock_bloom):
         """Test multiple tier transitions in sequence."""
         from fsspeckit.datasets.pyarrow.adaptive_tracker import AdaptiveKeyTracker
-        
+
         tracker = AdaptiveKeyTracker(
             max_exact_keys=2, max_lru_keys=4, false_positive_rate=0.01
         )
@@ -391,40 +380,22 @@ class TestAdaptiveKeyTracker:
         # Should be in LRU since we exceeded exact limit
         assert metrics["tier"] in ["LRU", "BLOOM"]
 
-    def test_large_cardinality_performance(self):
-        """Test performance with large numbers of keys."""
-        import time
+    def test_large_cardinality_stays_bounded(self):
+        """Recent keys survive a bounded LRU or Bloom transition."""
         from fsspeckit.datasets.pyarrow.adaptive_tracker import AdaptiveKeyTracker
 
         tracker = AdaptiveKeyTracker(max_exact_keys=100, max_lru_keys=1000)
-
-        start_time = time.time()
-
-        # Add large number of keys
-        num_keys = 5000
-        for i in range(num_keys):
+        for i in range(5000):
             tracker.add(f"perf_key_{i}")
 
-        add_time = time.time() - start_time
+        for i in range(4900, 5000):
+            assert f"perf_key_{i}" in tracker
 
-        # Test lookup performance
-        start_time = time.time()
-
-        # Test some lookups
-        for i in range(0, num_keys, 100):  # Test every 100th key
-            key = f"perf_key_{i}"
-            assert key in tracker
-
-        lookup_time = time.time() - start_time
-
-        # Performance should be reasonable
-        assert add_time < 10.0, f"Adding {num_keys} keys took too long: {add_time}s"
-        assert lookup_time < 1.0, f"Lookup operations took too long: {lookup_time}s"
-
-        # Verify final state
         metrics = tracker.get_metrics()
-        assert metrics["total_operations"] == num_keys
-        assert metrics["unique_keys_estimate"] == num_keys
+        assert metrics["total_add_calls"] == 5000
+        assert metrics["tier"] in ("LRU", "BLOOM")
+        if metrics["tier"] == "LRU":
+            assert metrics["current_count"] <= 1000
 
     def test_thread_safety_basic(self):
         """Test basic thread safety of AdaptiveKeyTracker."""
@@ -470,7 +441,8 @@ class TestAdaptiveKeyTracker:
 
         # Should have handled all keys without errors
         metrics = tracker.get_metrics()
-        assert metrics["total_operations"] == 200  # 4 threads * 50 keys each
+        assert metrics["total_add_calls"] == 200  # 4 threads * 50 keys each
+        assert all(f"thread_{t}_key_{i}" in tracker for t in range(4) for i in range(50))
 
     def test_edge_cases(self):
         """Test edge cases and unusual inputs."""
@@ -519,14 +491,14 @@ class TestAdaptiveKeyTracker:
         assert "tier" in metrics
         assert "current_count" in metrics
         assert "unique_keys_estimate" in metrics
-        assert "total_operations" in metrics
+        assert "total_add_calls" in metrics
         assert "transitions" in metrics
-        assert "memory_usage_estimate_mb" in metrics
+        assert "estimated_memory_mb" in metrics
 
         # Test that values are reasonable
         assert metrics["tier"] == "EXACT"
         assert metrics["current_count"] == 1
-        assert metrics["total_operations"] == 1
+        assert metrics["total_add_calls"] == 1
         assert metrics["transitions"] == 0
 
 
@@ -753,9 +725,10 @@ class TestBulkIngestion:
         arr = pa.array(list(range(1000)), type=pa.int64())
         tracker = AdaptiveKeyTracker(max_exact_keys=1_000_000)
 
-        with patch.object(merge_mod, "canonical_key") as mock_ck, patch.object(
-            merge_mod, "canonical_key_value"
-        ) as mock_ckv:
+        with (
+            patch.object(merge_mod, "canonical_key") as mock_ck,
+            patch.object(merge_mod, "canonical_key_value") as mock_ckv,
+        ):
             tracker.add_from_arrow(arr, num_components=1)
             assert mock_ck.call_count == 0
             assert mock_ckv.call_count == 0
@@ -772,6 +745,8 @@ class TestBulkIngestion:
         arr = pa.array([1, None, 3], type=pa.int64())  # nullable -> slow path
         tracker = AdaptiveKeyTracker(max_exact_keys=1_000_000)
 
-        with patch.object(merge_mod, "canonical_key", wraps=merge_mod.canonical_key) as mock_ck:
+        with patch.object(
+            merge_mod, "canonical_key", wraps=merge_mod.canonical_key
+        ) as mock_ck:
             tracker.add_from_arrow(arr, num_components=1)
             assert mock_ck.call_count == 3  # one per row

@@ -155,7 +155,7 @@ class TestPyArrowMergeCorrectness:
         assert result.target_count_after == 5
 
         # Verify final data
-        final_table = pq.read_table(Path(target_dir) / "target.parquet")
+        final_table = pq.read_table(target_dir)
         final_data = final_table.to_pydict()
 
         # Should have original 3 + 2 new = 5 rows
@@ -184,7 +184,7 @@ class TestPyArrowMergeCorrectness:
         assert result.target_count_after == 3
 
         # Verify final data
-        final_table = pq.read_table(Path(target_dir) / "target.parquet")
+        final_table = pq.read_table(target_dir)
         final_data = final_table.to_pydict()
 
         # Should still have 3 rows
@@ -215,7 +215,7 @@ class TestPyArrowMergeCorrectness:
         assert result.target_count_after == 5
 
         # Verify final data
-        final_table = pq.read_table(Path(target_dir) / "target.parquet")
+        final_table = pq.read_table(target_dir)
         final_data = final_table.to_pydict()
 
         # Should have original 3 + 2 new = 5 rows
@@ -272,7 +272,7 @@ class TestPyArrowMergeCorrectness:
             assert result.inserted == 1
 
             # Verify final table has all columns
-            final_table = pq.read_table(target_dir / "target.parquet")
+            final_table = pq.read_table(target_dir)
             assert "category" in final_table.column_names
 
             # Missing column should have nulls for new rows
