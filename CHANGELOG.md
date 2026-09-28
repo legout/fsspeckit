@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-09-28
+
+### Added
+
+- CSV, JSONL, and Parquet extension writes now use the supplied fsspec filesystem for data I/O. Parquet writes accept an explicit schema and report file metadata; CSV append handles empty files and missing final newlines. (#75–#77)
+- CSV and JSONL folder reads support filesystem-scoped discovery, explicit filename globs, grouped per-file results, and empty matches. JSONL part writes preserve row-oriented output and reject caller-named filename collisions before replacing data. (#78–#80)
+
+### Fixed
+
+- PyArrow merge rejects unsupported strategies before writing and keeps existing dataset columns in inserted upsert files when source rows omit them.
+
+## [0.28.1] - 2026-08-12
+
 ### Fixed
 
 - PyArrow I/O writes no longer fail on object stores when the credentials lack bucket-creation rights. `write_dataset`/`merge` now wrap the filesystem in a best-effort directory-creation view (same class, shared connection) so the unconditional `mkdir`/`mkdirs` calls -- our pre-write `mkdirs` and the one PyArrow's `FSSpecHandler.create_dir` issues internally during `dataset.write_dataset` -- swallow `(OSError, PermissionError)` instead of raising `IllegalLocationConstraintException`/`PermissionError`. Writes into an existing bucket never require creating it; a genuinely missing bucket still surfaces later as a clear `NoSuchBucket` error from the object write. The shared filesystem is never mutated, so this is safe across concurrent writers.
