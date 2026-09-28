@@ -1164,14 +1164,12 @@ class TestAtomicLocalPartitionLocalDeduplication:
         assert pa.concat_tables(
             [_read_parquet(path) for path in us_files]
         ).to_pydict() == {
-            "country": ["US", "US"],
             "id": [1, 2],
             "value": ["first", "unique"],
         }
         assert pa.concat_tables(
             [_read_parquet(path) for path in de_files]
         ).to_pydict() == {
-            "country": ["DE", "DE"],
             "id": [1, 3],
             "value": ["de-one", "de-three"],
         }

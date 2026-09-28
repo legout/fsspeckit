@@ -98,66 +98,66 @@ class AdaptiveKeyTracker:
         """
         # Use a loop to handle potential tier transitions during addition
         while True:
-                if self._tier == "EXACT":
-                    if self._exact_keys is None:
-                        # Defensive: tier mismatch, try to recover
-                        self._tier = "LRU"
-                        continue
-                    if key in self._exact_keys:
-                        return
-                    if len(self._exact_keys) < self.max_exact_keys:
-                        self._exact_keys.add(key)
-                        self._unique_keys_seen += 1
-                        return
-                    else:
-                        self._transition_to_lru()
-                        # Continue to next iteration to add to the new tier
-                elif self._tier == "LRU":
-                    if self._lru_keys is None:
-                        # Defensive: tier mismatch, try to recover
-                        if (
-                            HAS_BLOOM
-                            and ScalableBloomFilter is not None
-                            and self._bloom_filter
-                        ):
-                            self._tier = "BLOOM"
-                        else:
-                            # Re-initialize LRU if lost
-                            self._lru_keys = OrderedDict()
-                        continue
-                    if key in self._lru_keys:
-                        # Refresh LRU position
-                        self._lru_keys.move_to_end(key)
-                        return
-                    if len(self._lru_keys) < self.max_lru_keys:
-                        self._add_to_lru(key)
-                        return
-                    else:
-                        # Try transitioning to Bloom if available
-                        if HAS_BLOOM and ScalableBloomFilter is not None:
-                            self._transition_to_bloom()
-                            # Continue to next iteration to add to the new tier
-                        else:
-                            # Fallback: stay in LRU and evict oldest
-                            self._add_to_lru(key)
-                            return
-                elif self._tier == "BLOOM":
-                    if self._bloom_filter is None:
-                        # Defensive: try to recover by initializing Bloom
-                        if HAS_BLOOM and ScalableBloomFilter is not None:
-                            self._bloom_filter = ScalableBloomFilter(
-                                initial_capacity=self.max_lru_keys,
-                                error_rate=self.false_positive_rate,
-                            )
-                        else:
-                            self._tier = "LRU"
-                            self._lru_keys = OrderedDict()
-                            continue
-                    self._add_to_bloom(key)
+            if self._tier == "EXACT":
+                if self._exact_keys is None:
+                    # Defensive: tier mismatch, try to recover
+                    self._tier = "LRU"
+                    continue
+                if key in self._exact_keys:
+                    return
+                if len(self._exact_keys) < self.max_exact_keys:
+                    self._exact_keys.add(key)
+                    self._unique_keys_seen += 1
                     return
                 else:
-                    # Should not be reached
-                    break
+                    self._transition_to_lru()
+                    # Continue to next iteration to add to the new tier
+            elif self._tier == "LRU":
+                if self._lru_keys is None:
+                    # Defensive: tier mismatch, try to recover
+                    if (
+                        HAS_BLOOM
+                        and ScalableBloomFilter is not None
+                        and self._bloom_filter
+                    ):
+                        self._tier = "BLOOM"
+                    else:
+                        # Re-initialize LRU if lost
+                        self._lru_keys = OrderedDict()
+                    continue
+                if key in self._lru_keys:
+                    # Refresh LRU position
+                    self._lru_keys.move_to_end(key)
+                    return
+                if len(self._lru_keys) < self.max_lru_keys:
+                    self._add_to_lru(key)
+                    return
+                else:
+                    # Try transitioning to Bloom if available
+                    if HAS_BLOOM and ScalableBloomFilter is not None:
+                        self._transition_to_bloom()
+                        # Continue to next iteration to add to the new tier
+                    else:
+                        # Fallback: stay in LRU and evict oldest
+                        self._add_to_lru(key)
+                        return
+            elif self._tier == "BLOOM":
+                if self._bloom_filter is None:
+                    # Defensive: try to recover by initializing Bloom
+                    if HAS_BLOOM and ScalableBloomFilter is not None:
+                        self._bloom_filter = ScalableBloomFilter(
+                            initial_capacity=self.max_lru_keys,
+                            error_rate=self.false_positive_rate,
+                        )
+                    else:
+                        self._tier = "LRU"
+                        self._lru_keys = OrderedDict()
+                        continue
+                self._add_to_bloom(key)
+                return
+            else:
+                # Should not be reached
+                break
 
     def add_canonical_keys(self, keys: Iterable[Any]) -> int:
         """
@@ -476,8 +476,7 @@ def _arrow_array_to_canonical_keys(array: Any, num_components: int) -> set:
     if num_components > 1:
         # StructArray.to_pylist() yields one dict per row.
         return {
-            canonical_key(tuple(d.values()), num_components)
-            for d in array.to_pylist()
+            canonical_key(tuple(d.values()), num_components) for d in array.to_pylist()
         }
 
     pa_type = array.type

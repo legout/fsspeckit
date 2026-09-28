@@ -132,8 +132,8 @@ class DuckDBDatasetIO(BaseDatasetHandler):
     This class provides methods for reading and writing parquet files and datasets
     using DuckDB's high-performance parquet engine.
 
-    Inherits the BaseDatasetHandler contract to provide a consistent interface
-    across different backend implementations.
+    Implements the DatasetHandler protocol through BaseDatasetHandler to provide
+    a consistent interface across different backend implementations.
 
     Args:
         connection: DuckDB connection manager

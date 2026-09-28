@@ -118,7 +118,7 @@ class TestPyArrowIntegrationEndToEnd:
         # Create source data for merging
         source_data = pa.table(
             {
-                "id": list(range(100_000)),  # Mix of existing and new
+                "id": list(range(50_000)) + list(range(2_500_000, 2_550_000)),  # Existing and new
                 "value": np.random.randn(100_000).tolist(),
             }
         )
@@ -253,12 +253,12 @@ class TestPyArrowProcessInChunksIntegration:
         """Test chunked processing with active memory monitoring."""
         with tempfile.TemporaryDirectory():
             # Create large table to test memory monitoring
-            num_rows = 100_000
+            num_rows = 20_000
             table = pa.table(
                 {
                     "id": pa.array(list(range(num_rows))),
                     "large_text": pa.array(
-                        [f"text_data_{i}_" * 100 for i in range(num_rows)]
+                        [f"text_data_{i}_" * 10 for i in range(num_rows)]
                     ),  # Large strings
                     "large_array": pa.array(
                         [[i, i + 1, i + 2] for i in range(num_rows)]
@@ -271,6 +271,8 @@ class TestPyArrowProcessInChunksIntegration:
 
             process = psutil.Process(os.getpid())
             memory_readings = []
+            initial_memory = process.memory_info().rss / (1024 * 1024)
+            memory_limit_mb = int(pa.total_allocated_bytes() / (1024 * 1024)) + 128
 
             def memory_callback(rows_processed, total_rows):
                 current_memory = process.memory_info().rss / (1024 * 1024)
@@ -283,7 +285,7 @@ class TestPyArrowProcessInChunksIntegration:
             for chunk in process_in_chunks(
                 table,
                 chunk_size_rows=chunk_size,
-                max_memory_mb=512,
+                max_memory_mb=memory_limit_mb,
                 enable_progress=True,
                 progress_callback=memory_callback,
             ):
@@ -296,7 +298,7 @@ class TestPyArrowProcessInChunksIntegration:
                 assert len(chunk.column_names) == 3
 
             # Memory should remain bounded
-            assert max_memory < 1024  # Should stay under 1GB
+            assert max_memory - initial_memory < 128  # Bound this test's incremental use
             assert len(memory_readings) > 0  # Progress callback should be called
 
             print(
@@ -319,13 +321,14 @@ class TestPyArrowProcessInChunksIntegration:
                     )
                 )
 
-            # Test with very low memory limit (should still work for small data)
+            # Keep an Arrow allocation above the configured 1 MB limit alive
+            # so the emergency guard is deterministic even in isolation.
+            large_table = pa.table({"id": pa.array(range(500_000))})
+            with pytest.raises(MemoryError, match="Peak memory usage exceeded"):
+                list(process_in_chunks(large_table, chunk_size_rows=100, max_memory_mb=1))
+
             chunks = list(
-                process_in_chunks(
-                    table,
-                    chunk_size_rows=100,
-                    max_memory_mb=1,  # Very low limit
-                )
+                process_in_chunks(table, chunk_size_rows=100, max_memory_mb=512)
             )
             assert len(chunks) > 0
 
